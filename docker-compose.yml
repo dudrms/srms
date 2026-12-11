@@ -1,0 +1,155 @@
+# SRMS 컨테이너 실행 (Apache + PHP). 사용법은 맨 아래 주석 참고.
+# - 소스는 이미지에 넣지 않고 이 폴더를 읽기 전용으로 마운트합니다(.tools·개발 DB 가 이미지에 섞이지 않게).
+# - 데이터(DB·첨부·백업·메일·로그)는 named volume `srms_storage` 에 보관합니다. 컨테이너를 지워도 유지됩니다.
+# - 설정은 이 폴더의 `.env`(.env.example 을 복사)로 합니다. 앱이 직접 읽습니다.
+# - Compose v2.17 이상 필요(dockerfile_inline).
+
+name: srms
+
+x-srms: &srms
+  image: srms:local
+  build:
+    args:
+      PHP_TAG: ${PHP_TAG:-8.5-apache}
+    dockerfile_inline: |
+      ARG PHP_TAG
+      FROM php:$${PHP_TAG}
+      RUN apt-get update \
+       && apt-get install -y --no-install-recommends libicu-dev tzdata \
+       && docker-php-ext-install intl \
+       && rm -rf /var/lib/apt/lists/*
+      RUN { \
+            echo 'expose_php = Off'; \
+            echo 'display_errors = Off'; \
+            echo 'display_startup_errors = Off'; \
+            echo 'log_errors = On'; \
+            echo 'error_log = /srv/srms/storage/logs/php-error.log'; \
+            echo 'date.timezone = Asia/Seoul'; \
+            echo 'memory_limit = 256M'; \
+            echo 'max_execution_time = 60'; \
+            echo 'file_uploads = On'; \
+            echo 'upload_max_filesize = 20M'; \
+            echo 'post_max_size = 64M'; \
+            echo 'max_file_uploads = 20'; \
+            echo 'allow_url_fopen = Off'; \
+            echo 'allow_url_include = Off'; \
+            echo 'disable_functions = exec,shell_exec,system,passthru,proc_open,popen,show_source'; \
+            echo 'session.use_strict_mode = 1'; \
+            echo 'session.use_only_cookies = 1'; \
+            echo 'session.cookie_httponly = 1'; \
+            echo 'session.cookie_samesite = Lax'; \
+            echo 'opcache.enable = 1'; \
+            echo 'opcache.validate_timestamps = 1'; \
+          } > /usr/local/etc/php/conf.d/90-srms.ini
+      RUN { \
+            echo 'ServerTokens Prod'; \
+            echo 'ServerSignature Off'; \
+            echo 'LimitRequestBody 67108864'; \
+            echo 'DocumentRoot /srv/srms/public'; \
+            echo '<Directory /srv/srms/public>'; \
+            echo '  Options -Indexes -MultiViews'; \
+            echo '  AllowOverride None'; \
+            echo '  Require all granted'; \
+            echo '  DirectoryIndex index.php'; \
+            echo '  FallbackResource /index.php'; \
+            echo '</Directory>'; \
+            echo '<FilesMatch "\.php$$">'; \
+            echo '  Require all denied'; \
+            echo '</FilesMatch>'; \
+            echo '<Files "index.php">'; \
+            echo '  Require all granted'; \
+            echo '</Files>'; \
+            echo '<FilesMatch "^\.">'; \
+            echo '  Require all denied'; \
+            echo '</FilesMatch>'; \
+          } > /etc/apache2/conf-available/srms.conf \
+       && sed -i 's#DocumentRoot /var/www/html#DocumentRoot /srv/srms/public#' /etc/apache2/sites-available/000-default.conf \
+       && a2enconf srms
+      WORKDIR /srv/srms
+  environment:
+    TZ: Asia/Seoul
+  volumes:
+    - ./:/srv/srms:ro
+    - srms_storage:/srv/srms/storage
+  restart: unless-stopped
+
+services:
+  # 웹(Apache + mod_php). 시작할 때 저장소 폴더 권한을 맞추고 DB 마이그레이션(멱등)을 적용한 뒤 기동합니다.
+  srms:
+    <<: *srms
+    container_name: srms-web
+    ports:
+      - "${SRMS_PORT:-8080}:80"
+    command:
+      - sh
+      - -c
+      - |
+        mkdir -p storage/db storage/attachments storage/logs storage/backup storage/mail
+        chown -R www-data:www-data storage
+        runuser -u www-data -- php bin/migrate.php || exit 1
+        exec apache2-foreground
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1', 80) ? 0 : 1);"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  # 주기 작업: 1시간마다 알림 적재·메일 발송/재시도(bin/cron.php)
+  cron:
+    <<: *srms
+    container_name: srms-cron
+    depends_on:
+      srms:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          runuser -u www-data -- php bin/cron.php >> storage/logs/cron.log 2>&1
+          sleep 3600
+        done
+
+  # 매일 02:30: DB 스냅샷 + 첨부 증분 복사 + 보관기간 정리(bin/backup.php)
+  backup:
+    <<: *srms
+    container_name: srms-backup
+    depends_on:
+      srms:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          if [ "$$(date +%H%M)" = "0230" ]; then
+            runuser -u www-data -- php bin/backup.php >> storage/logs/backup.log 2>&1
+            sleep 61
+          fi
+          sleep 30
+        done
+
+volumes:
+  srms_storage:
+
+# ---------------------------------------------------------------------------------------------
+# 사용법
+#  1) cp .env.example .env  후 값 입력(APP_URL, SMTP_* 등). 이 파일의 SRMS_PORT(기본 8080)로 접속 포트를 바꿀 수 있습니다.
+#     (고객사 패키지는 env.pmcm.sample 을 .env 로 복사하면 대부분 채워져 있습니다)
+#     .env 는 컨테이너(www-data, uid/gid 33)가 읽을 수 있어야 합니다: chown "$USER":33 .env && chmod 640 .env  (600 금지)
+#     값 뒤에 `# 주석` 을 붙이지 마세요(앱이 주석까지 값으로 읽음).
+#  2) 기동:            docker compose up -d --build
+#  3) 최초 설치(1회):  docker compose exec -u www-data srms php bin/install.php \
+#                        --company=HQ --company-name="본사" --admin=admin --admin-name="관리자" --admin-email=a@x.com
+#     시드 DB(seed/srms.sqlite)가 있는 패키지는 install.php 대신 기동 전에 시드를 볼륨에 넣습니다:
+#        docker compose run --rm --no-deps --entrypoint sh -v "$PWD/seed:/seed:ro" srms -c \
+#          'mkdir -p /srv/srms/storage/db && cp /seed/srms.sqlite /srv/srms/storage/db/srms.sqlite'
+#        docker compose up -d --build
+#  4) 점검:            docker compose exec -u www-data srms php bin/doctor.php
+#  5) 로그 확인:       docker compose logs -f srms
+#  - exec 는 반드시 `-u www-data` 로 실행하세요(root 로 실행하면 DB 파일 소유자가 달라져 웹에서 쓸 수 없습니다).
+#  - 코드를 새 버전으로 교체한 뒤:  docker compose up -d --build  (시작할 때 마이그레이션이 자동 적용됩니다)
+#  - HTTPS 는 앞단 리버스 프록시에서 처리하고 .env 에 TRUST_PROXY=1, APP_URL=https://... 를 설정하세요.
+#  - SQLite 는 파일 DB 이므로 web 컨테이너는 1개만 운영하세요(scale 금지).
+# ---------------------------------------------------------------------------------------------
